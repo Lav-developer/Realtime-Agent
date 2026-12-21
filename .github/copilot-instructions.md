@@ -1,11 +1,9 @@
-## Copilot instructions for Realtime Agent
+# Realtime Agent development
 
-Weekend live-support app: Node.js + Express + Socket.IO and a vanilla client in `public/`.
-
-- Persistent user ids come from the client. Socket ids are transport-only.
-- Host role is granted only after a server-side access-code check (`lib/hostAuth.js`). Never trust `role` from the client. Never put the code in the UI or client JS.
-- Default rooms: General, Coding, Career, Projects. Only a host can create more rooms. `join-room` must not create rooms.
-- Persistence (`data/rooms.json`) is opt-in via `ENABLE_PERSISTENCE`.
-- Keep using `textContent` / element builders for user content.
-
-Key events: `join` / `joined`, `workspace`, `session`, `request-help`, `create-room` (host only).
+- Node.js + Express + Socket.IO, vanilla client in public/.
+- Public IDs are never authentication credentials. Use server-issued signed guest identity and a separate host grant; never trust client role, id or room membership.
+- Never place a host code or signing secret in a client bundle, commit, test production fixture or log.
+- Default room: General. Only hosts create public rooms. Joining a room must not create it. Internal Socket.IO room keys have a separate namespace.
+- Use authenticated attachment transfer and check room access before any download.
+- Render user content with textContent and element builders, not user-controlled innerHTML.
+- Keep persistence opt-in and backward compatible with public history. Run npm run check, npm test, and npm run test:browser before merging.

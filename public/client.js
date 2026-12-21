@@ -60,6 +60,7 @@
     rtt: null,
     conn: 'connecting',
     left: false,
+    joining: false, rejoining: false, sending: false, uploading: false, hasOlder: false, hostPanel: null, muted: false, pendingSend: null,
   };
 
   function loadPrefs() {
@@ -75,17 +76,34 @@
     try { localStorage.setItem('agent.prefs', JSON.stringify(state.prefs)); } catch {}
   }
 
-  function uid() {
-    try {
-      let id = sessionStorage.getItem('agent.uid');
-      if (!id) {
-        id = (crypto.randomUUID && crypto.randomUUID()) || `u_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-        sessionStorage.setItem('agent.uid', id);
-      }
-      return id;
-    } catch {
-      return `u_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-    }
+  function stored(key, host = false) {
+    try { return (host ? sessionStorage : localStorage).getItem(key) || ''; } catch { return ''; }
+  }
+  function remember(key, value, host = false) {
+    try { const storage = host ? sessionStorage : localStorage; if (value) storage.setItem(key, value); else storage.removeItem(key); } catch {}
+  }
+  function uniqueId() {
+    return globalThis.crypto?.randomUUID?.() || `c_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  }
+  function credentials() {
+    return { sessionToken: stored('agent.session'), hostToken: stored('agent.host', true) };
+  }
+  function updateComposer() {
+    const ready = socket.connected && state.joined && !state.rejoining && !state.sending && !!state.room;
+    msgInput.disabled = !ready;
+    sendBtn.disabled = !ready || state.uploading;
+    $('attachBtn').disabled = !ready || state.uploading;
+  }
+  function updateRoomTools() {
+    const meta = state.roomMeta || {};
+    const banner = $('pinnedBanner');
+    banner.hidden = !meta.pinned;
+    $('pinnedText').textContent = meta.pinned ? `${meta.pinned.userName || 'User'}: ${meta.pinned.text || 'Attachment'}` : '';
+    $('unpinBtn').hidden = state.me?.role !== 'host';
+    $('historyMore').hidden = !state.hasOlder;
+    $('hostBtn').hidden = state.me?.role !== 'host';
+    $('roomStatus').hidden = !(meta.locked || meta.resolved || state.session.paused || state.muted);
+    $('roomStatus').textContent = state.muted ? 'You are temporarily muted.' : state.session.paused ? 'Host has paused guest messaging.' : meta.locked ? 'This channel is read-only for guests.' : meta.resolved ? 'Help request marked resolved.' : '';
   }
 
   function parseHelpText(text) {
@@ -279,14 +297,24 @@
     });
   }
 
-  function openModal(id) { $(id).hidden = false; }
-  function closeModal(id) { $(id).hidden = true; }
+  let modalFocus = null;
+  function openModal(id) {
+    const modal = $(id);
+    modalFocus = document.activeElement;
+    modal.hidden = false;
+    modal.querySelector('input:not([type=hidden]), textarea, select, button')?.focus();
+  }
+  function closeModal(id) {
+    $(id).hidden = true;
+    if (modalFocus?.isConnected) modalFocus.focus();
+    modalFocus = null;
+  }
 
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.getAttribute('data-close')));
   });
   document.querySelectorAll('.modal').forEach((m) => {
-    m.addEventListener('click', (e) => { if (e.target === m) m.hidden = true; });
+    m.addEventListener('click', (e) => { if (e.target === m) closeModal(m.id); });
   });
 
   function setSidebar(open) {
@@ -343,7 +371,7 @@
         el('span', { class: 'name' },
           el('span', { text: d.peer.name }),
           d.peer.role === 'host' ? el('span', { class: 'role-pill host', text: 'HOST' }) : null,
-          el('span', { class: 'preview', text: d.help ? `Help · ${last}` : last })
+          el('span', { class: 'preview', text: d.help ? `${d.resolved ? 'Resolved' : 'Help'} · ${last}` : last })
         ),
         el('span', { class: 'nav-meta' }, d.unread ? el('span', { class: 'unread-pill', text: String(d.unread) }) : null)
       );
@@ -390,6 +418,7 @@
       unreadBadge.hidden = true;
     }
     document.title = unread && document.hidden ? `(${unread}) Agent` : 'Agent · Live support';
+    updateRoomTools();
     const createBtn = $('newRoomBtn');
     if (createBtn) createBtn.hidden = !state.canCreateRoom;
   }
@@ -409,6 +438,7 @@
 
   function setConn(kind, rtt) {
     state.conn = kind;
+    updateComposer();
     if (rtt != null) state.rtt = rtt;
     const elStatus = $('connStatus');
     const banner = connBanner;
@@ -437,7 +467,9 @@
   }
 
   function setSession(session, fromSocket) {
-    state.session = { live: !!(fromSocket || session?.live), hostOnline: !!session?.hostOnline, hosts: session?.hosts || 0 };
+    state.session = { live: !!(fromSocket || session?.live), hostOnline: !!session?.hostOnline, hosts: session?.hosts || 0, announcement: session?.announcement || '', paused: !!session?.paused };
+    for (const id of ['announcement', 'gateAnnouncement']) { $(id).hidden = !state.session.announcement; $(id).textContent = state.session.announcement; }
+    updateRoomTools();
     const live = state.conn === 'connected' || state.conn === 'connecting' && state.session.live;
     const gateLive = $('gateLive');
     const pill = $('sessionPill');
@@ -592,23 +624,24 @@
       const grid = el('div', { class: 'attach-grid' });
       msg.attachments.forEach((f) => {
         if ((f.type || '').startsWith('image/')) {
-          const img = el('img', { class: 'attach-img', src: f.url, alt: f.name || 'image' });
-          img.addEventListener('click', () => openLightbox(f.url, f.name));
+          const img = el('img', { class: 'attach-img', alt: f.name || 'image', loading: 'lazy' });
+          attachmentUrl(f).then(url => {
+            img.src = url;
+            img.addEventListener('click', () => openLightbox(url, f.name));
+          }).catch(() => { img.alt = 'Attachment unavailable'; });
           grid.appendChild(img);
         } else {
           const fileName = f.name || 'download';
-          const href = `/download/${encodeURIComponent(String(f.url || '').split('/').pop() || '')}?name=${encodeURIComponent(fileName)}`;
-          grid.appendChild(el(
-            'a',
-            {
-              class: 'file-chip',
-              href,
-              download: fileName,
-              rel: 'noopener',
-              title: `Download ${fileName}`,
+          grid.appendChild(el('button', {
+            type: 'button', class: 'file-chip', title: `Download ${fileName}`,
+            onclick: async () => {
+              try {
+                const url = await attachmentUrl(f);
+                const link = el('a', { href: url, download: fileName });
+                document.body.append(link); link.click(); link.remove();
+              } catch { toast('Attachment unavailable'); }
             },
-            `⬇ ${fileName}${f.size ? ` · ${prettySize(f.size)}` : ''}`
-          ));
+          }, `⬇ ${fileName}${f.size ? ` · ${prettySize(f.size)}` : ''}`));
         }
       });
       bubble.appendChild(grid);
@@ -647,6 +680,7 @@
       bar.appendChild(el('button', { type: 'button', title: `React ${e}`, onclick: () => socket.emit('reaction', { messageId: msg.id, emoji: e }) }, e));
     });
     bar.appendChild(el('button', { type: 'button', title: 'Reply', onclick: () => setReply(msg) }, '↩'));
+    if (state.me?.role === 'host') bar.appendChild(el('button', { type: 'button', title: 'Pin message', 'aria-label': 'Pin message', onclick: () => hostAction('pin', { room: state.room, messageId: msg.id }) }, 'Pin'));
     if (mine) {
       bar.appendChild(el('button', { type: 'button', title: 'Edit', onclick: () => beginEdit(msg) }, 'Edit'));
     }
@@ -722,6 +756,31 @@
     no.addEventListener('click', onNo);
   }
 
+  const fileCache = new Map();
+  let fileGeneration = 0;
+  function clearAttachmentCache() {
+    fileGeneration++;
+    for (const promise of fileCache.values()) promise.then(url => URL.revokeObjectURL(url)).catch(() => {});
+    fileCache.clear();
+    $('lightbox').hidden = true;
+    $('lightboxImg').removeAttribute('src');
+  }
+  async function attachmentUrl(file) {
+    if (typeof file.url !== 'string' || !/^\/uploads\/[A-Za-z0-9_.-]+$/.test(file.url)) throw new Error('Invalid attachment');
+    if (!fileCache.has(file.url)) {
+      const generation = fileGeneration;
+      const promise = fetch(file.url, { headers: { Authorization: 'Bearer ' + stored('agent.session') }, signal: AbortSignal.timeout(30000) }).then(async response => {
+        if (!response.ok) throw new Error('Attachment unavailable');
+        const url = URL.createObjectURL(await response.blob());
+        if (generation !== fileGeneration) { URL.revokeObjectURL(url); throw new Error('Room changed'); }
+        return url;
+      });
+      fileCache.set(file.url, promise);
+      promise.catch(() => { if (fileCache.get(file.url) === promise) fileCache.delete(file.url); });
+    }
+    return fileCache.get(file.url);
+  }
+
   function openLightbox(src, alt) {
     $('lightboxImg').src = src;
     $('lightboxImg').alt = alt || '';
@@ -730,13 +789,15 @@
   $('lightbox').addEventListener('click', () => { $('lightbox').hidden = true; });
 
   function joinRoom(name) {
-    if (!name) return;
+    if (!name || !state.joined || !socket.connected || state.sending || state.uploading) return;
+    if (state.room && state.room !== name) remember('agent.draft.' + state.room, msgInput.value, true);
     socket.emit('join-room', name);
     try { localStorage.setItem('agent.room', name); } catch {}
     setSidebar(false);
   }
 
   function startDm(userId) {
+    if (!socket.connected || !state.joined || state.rejoining || state.sending || state.uploading) return;
     socket.emit('create-dm', userId);
     setSidebar(false);
   }
@@ -760,10 +821,20 @@
     }
     state.left = true;
     state.joined = false;
+    state.joining = false;
+    state.rejoining = false;
+    clearAttachmentCache();
+    state.sending = false;
+    state.pendingSend = null;
+    clearTimeout(state.readTimer);
+    state.uploading = false;
+    state.muted = false;
+    state.hostPanel = null;
+    remember('agent.host', '', true);
+    if (state.room) remember('agent.draft.' + state.room, '', true);
     try { sessionStorage.setItem('agent.left', '1'); } catch {}
     try { localStorage.removeItem('agent.room'); } catch {}
-    try { socket.emit('stop-typing'); } catch {}
-    try { socket.emit('leave'); } catch {}
+    if (socket.connected) { socket.emit('stop-typing'); socket.emit('leave'); }
     state.me = null;
     state.room = null;
     state.roomMeta = null;
@@ -805,28 +876,35 @@
 
   function enterWorkspace(name) {
     const clean = String(name || '').trim().slice(0, 32);
-    if (!clean) return;
-    try { localStorage.setItem('agent.name', clean); } catch {}
+    if (!clean || state.joining || state.joined) return;
+    if (!socket.connected) return toast('Waiting for a connection. Please try again.');
+    remember('agent.name', clean);
     const codeEl = $('gateCode');
-    const hostCode = codeEl && codeEl.value ? codeEl.value : '';
-    if (codeEl) codeEl.value = '';
+    const hostCode = codeEl.value;
     const me = {
-      id: uid(),
-      name: clean,
-      color: state.prefs.color || colorFromId(uid()),
-      room: (() => { try { return localStorage.getItem('agent.room') || 'General'; } catch { return 'General'; } })(),
+      ...credentials(), name: clean,
+      color: state.prefs.color || colorFromId(clean),
+      room: stored('agent.room') || 'General',
     };
     state.left = false;
-    try { sessionStorage.removeItem('agent.left'); } catch {}
-    state.me = me;
-    socket.emit('join', hostCode ? { ...me, hostCode } : me);
-    showApp();
-    msgInput.disabled = false;
-    sendBtn.disabled = false;
-    msgInput.focus();
-    if (state.prefs.notif && 'Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission().catch(() => {});
-    }
+    remember('agent.left', '', true);
+    state.me = { name: me.name, color: me.color };
+    state.joining = true;
+    $('gateEnter').disabled = true;
+    $('gateError').hidden = true;
+    socket.timeout(10000).emit('join', hostCode ? { ...me, hostCode } : me, (err, result) => {
+      state.joining = false;
+      $('gateEnter').disabled = false;
+      if (state.left) return;
+      if (err || !result?.ok) {
+        $('gateError').textContent = result?.error || 'Connection timed out. Try again.';
+        $('gateError').hidden = false;
+        if (!state.joined) state.me = null;
+        return;
+      }
+      codeEl.value = '';
+      if (state.prefs.notif && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+    });
   }
 
   $('gateForm').addEventListener('submit', (e) => {
@@ -839,7 +917,7 @@
   $('gateName').focus();
   try {
     const left = sessionStorage.getItem('agent.left') === '1';
-    if (!left && remembered && localStorage.getItem('agent.room')) enterWorkspace(remembered);
+    if (!left && remembered && stored('agent.room') && stored('agent.session')) socket.once('connect', () => enterWorkspace(remembered));
   } catch {}
 
   navSearch.addEventListener('input', () => {
@@ -880,9 +958,14 @@
     const name = $('newRoomName').value.trim();
     const description = $('newRoomDesc').value.trim();
     if (!name) return;
-    socket.emit('create-room', { name, description });
-    $('newRoomForm').reset();
-    closeModal('newRoomModal');
+    if (!socket.connected) return toast('Reconnect before creating a channel');
+    const submit = $('newRoomForm').querySelector('[type=submit]');
+    submit.disabled = true;
+    socket.timeout(8000).emit('create-room', { name, description }, (err, result) => {
+      submit.disabled = false;
+      if (err || !result?.ok) return toast(result?.error || 'Channel creation not confirmed');
+      $('newRoomForm').reset(); closeModal('newRoomModal');
+    });
   });
 
   function paintColors(active) {
@@ -903,6 +986,7 @@
 
   function openSettings() {
     if (state.me) $('setName').value = state.me.name;
+    $('setTheme').value = state.prefs.theme;
     $('setNotif').checked = !!state.prefs.notif;
     $('setSound').checked = !!state.prefs.sound;
     $('setPresence').checked = !!state.prefs.presence;
@@ -922,8 +1006,18 @@
     const node = $(id);
     if (node) node.addEventListener('click', logout);
   });
+  $('forgetDevice').addEventListener('click', () => {
+    if (!window.confirm('Forget this device? You will lose access to this browser identity and its private conversations.')) return;
+    logout();
+    for (const key of ['agent.session','agent.name','agent.room','agent.prefs','agent.uid']) remember(key,'');
+    remember('agent.host','',true);
+    try { for (const key of Object.keys(sessionStorage)) if (key.startsWith('agent.draft.')) sessionStorage.removeItem(key); } catch {}
+    $('gateName').value = '';
+    toast('Device identity removed');
+  });
   $('settingsForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    applyTheme($('setTheme').value);
     state.prefs.notif = $('setNotif').checked;
     state.prefs.sound = $('setSound').checked;
     state.prefs.presence = $('setPresence').checked;
@@ -946,9 +1040,10 @@
   }
   msgInput.addEventListener('input', () => {
     resizeComposer();
-    socket.emit('typing');
+    if (state.room) remember('agent.draft.' + state.room, msgInput.value, true);
+    if (socket.connected && state.joined) socket.volatile.emit('typing');
     clearTimeout(msgInput._t);
-    msgInput._t = setTimeout(() => socket.emit('stop-typing'), 1100);
+    msgInput._t = setTimeout(() => socket.volatile.emit('stop-typing'), 1100);
   });
 
   composer.addEventListener('submit', (e) => {
@@ -956,7 +1051,7 @@
     sendCurrent();
   });
   msgInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       sendCurrent();
     }
@@ -965,32 +1060,48 @@
   function sendCurrent() {
     const text = msgInput.value.trim();
     if (!text && !state.attachments.length) return;
-    if (!state.joined) return toast('Join the workspace first');
-    socket.emit('message', {
-      text,
-      room: state.room,
-      replyTo: state.replyTo,
-      attachments: state.attachments,
+    if (!state.joined || !socket.connected || state.rejoining || !state.room) return toast('Reconnect before sending. Your draft is kept.');
+    if (state.sending || state.uploading) return;
+    const comparable = JSON.stringify([state.room, text, state.replyTo, state.attachments]);
+    const clientId = state.pendingSend?.comparable === comparable ? state.pendingSend.clientId : uniqueId();
+    state.pendingSend = { comparable, clientId };
+    state.sending = true;
+    updateComposer();
+    const room = state.room;
+    socket.timeout(8000).emit('message', { text, room, replyTo: state.replyTo, attachments: state.attachments, clientId }, (err, result) => {
+      state.sending = false;
+      updateComposer();
+      if (state.left || room !== state.room) return;
+      if (err || !result?.ok) return toast(result?.error || 'Send not confirmed. Retry safely; your draft is kept.');
+      state.pendingSend = null;
+      msgInput.value = '';
+      remember('agent.draft.' + room, '', true);
+      resizeComposer();
+      state.replyTo = null;
+      replyBar.hidden = true;
+      state.attachments = [];
+      attachPreview.hidden = true;
+      attachPreview.innerHTML = '';
+      socket.volatile.emit('stop-typing');
+      state.stickBottom = true;
+      msgInput.focus();
     });
-    msgInput.value = '';
-    resizeComposer();
-    state.replyTo = null;
-    replyBar.hidden = true;
-    state.attachments = [];
-    attachPreview.hidden = true;
-    attachPreview.innerHTML = '';
-    socket.emit('stop-typing');
-    state.stickBottom = true;
   }
 
   async function uploadFile(file) {
-    if (!file) return;
+    if (!file || state.uploading || !state.joined || !socket.connected) return;
+    if (file.size > 8 * 1024 * 1024) return toast('Maximum attachment size is 8 MB');
+    state.uploading = true;
+    updateComposer();
+    toast('Uploading attachment…', 1800);
+    const room = state.room;
     const body = new FormData();
     body.append('file', file);
     try {
-      const res = await fetch('/upload', { method: 'POST', body });
+      const res = await fetch('/upload', { method: 'POST', body, headers: { Authorization: 'Bearer ' + stored('agent.session') }, signal: AbortSignal.timeout(30000) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Upload failed');
+      if (state.left || room !== state.room) return;
       state.attachments = [data];
       attachPreview.hidden = false;
       attachPreview.innerHTML = '';
@@ -1000,7 +1111,7 @@
       msgInput.focus();
     } catch (err) {
       toast(err.message || 'Upload failed');
-    }
+    } finally { state.uploading = false; updateComposer(); }
   }
 
   $('attachBtn').addEventListener('click', () => fileInput.click());
@@ -1064,8 +1175,17 @@
   document.addEventListener('click', () => { emojiPopover.hidden = true; });
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      const dialog = [...document.querySelectorAll('.modal')].find(m => !m.hidden);
+      if (dialog) {
+        const focusable = [...dialog.querySelectorAll('button, input, textarea, select, a[href]')].filter(n => !n.disabled && n.offsetParent !== null);
+        const first = focusable[0], last = focusable.at(-1);
+        if (first && e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (last && !e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    }
     if (e.key === 'Escape') {
-      document.querySelectorAll('.modal').forEach((m) => { m.hidden = true; });
+      document.querySelectorAll('.modal:not([hidden])').forEach(m => closeModal(m.id));
       emojiPopover.hidden = true;
       $('lightbox').hidden = true;
       setSidebar(false);
@@ -1097,11 +1217,13 @@
     setConn('connected');
     setSession(state.session, true);
     if (!state.left && state.me && state.joined) {
-      socket.emit('join', { id: state.me.id, name: state.me.name, color: state.me.color, room: state.room || 'General' });
+      state.rejoining = true; updateComposer();
+      socket.timeout(10000).emit('join', { ...credentials(), name: state.me.name, color: state.me.color, room: state.room || 'General' }, (err, result) => { if (err || !result?.ok) { state.joined = false; state.rejoining = false; showGate(); toast(result?.error || 'Please join again'); } });
     }
     pingOnce();
   });
   socket.on('disconnect', (reason) => {
+    state.rejoining = state.joined;
     if (reason === 'io client disconnect') setConn('disconnected');
     else setConn('reconnecting');
     setSession({ live: false, hostOnline: false, hosts: 0 });
@@ -1123,8 +1245,13 @@
 
   socket.on('joined', (user) => {
     if (state.left) return;
-    state.me = { ...(state.me || {}), ...user };
+    const { sessionToken, hostToken, ...profile } = user;
+    if (sessionToken) { remember('agent.session', sessionToken); remember('agent.host', hostToken || '', true); }
+    state.me = { ...(state.me || {}), ...profile };
     state.joined = true;
+    state.rejoining = false;
+    showApp();
+    updateComposer();
     updateMeCard();
   });
 
@@ -1135,15 +1262,32 @@
     state.dms = payload.dms || [];
     state.users = payload.users || [];
     state.canCreateRoom = !!payload.canCreateRoom;
+    $('helpBtn').textContent = payload.helpPending ? `Help (${payload.helpPending})` : 'Help';
+    state.hostPanel = payload.hostPanel;
+    state.muted = payload.mutedUntil > Date.now();
+    if (payload.currentMeta && state.room) state.roomMeta = payload.currentMeta;
+    if (!$('hostModal').hidden) renderHostPanel();
     onlineLabel.textContent = `${payload.online || state.users.length} online`;
     renderNav();
     updateHeader();
     updateMeCard();
   });
 
-  socket.on('room-joined', ({ room, label, meta, messages, lastSeen }) => {
+  socket.on('room-joined', ({ room, label, meta, messages, lastSeen, hasOlder }) => {
     if (state.left || !state.joined) return;
+    if (state.room !== room) {
+      clearAttachmentCache();
+      if (state.room) remember('agent.draft.' + state.room, msgInput.value, true);
+      msgInput.value = stored('agent.draft.' + room, true);
+      resizeComposer();
+      state.attachments = []; attachPreview.hidden = true;
+      state.replyTo = null; replyBar.hidden = true;
+      state.typers.clear(); renderTyping();
+      state.pendingSend = null;
+    }
     state.room = room;
+    state.hasOlder = !!hasOlder;
+    updateComposer();
     state.roomLabel = label || room;
     state.roomMeta = meta || { type: 'public' };
     state.messages = Array.isArray(messages) ? messages : [];
@@ -1154,6 +1298,7 @@
     renderNav();
     updateHeader();
     socket.emit('mark-read', room);
+    updateRoomTools();
     try { localStorage.setItem('agent.room', room); } catch {}
   });
 
@@ -1166,6 +1311,7 @@
       // bottom no longer appears "near" it.
       const wasNearBottom = nearBottom();
       state.messages.push(msg);
+      if (state.messages.length > 600) { state.messages.shift(); renderMessages(); return; }
       if (state.query) {
         renderMessages();
       } else {
@@ -1186,6 +1332,10 @@
           state.stickBottom = false;
         }
       }
+    }
+    if (msg.room === state.room && !document.hidden && nearBottom()) {
+      clearTimeout(state.readTimer);
+      state.readTimer = setTimeout(() => { if (state.room === msg.room && socket.connected && !document.hidden) socket.emit('mark-read', msg.room); }, 250);
     }
     if (msg.user?.id !== state.me?.id) {
       if (document.hidden) {
@@ -1226,8 +1376,9 @@
     if (room !== state.room || user?.id === state.me?.id) return;
     state.typers.set(user.id, user.name);
     renderTyping();
-    clearTimeout(state.typers._t);
-    state.typers._t = setTimeout(() => { state.typers.delete(user.id); renderTyping(); }, 2000);
+    const stamp = Date.now();
+    state.typers.set(user.id, { name: user.name, stamp });
+    setTimeout(() => { if (state.typers.get(user.id)?.stamp === stamp) { state.typers.delete(user.id); renderTyping(); } }, 2000);
   });
 
   socket.on('stop-typing', ({ room, user }) => {
@@ -1237,7 +1388,7 @@
   });
 
   function renderTyping() {
-    const names = [...state.typers.values()];
+    const names = [...state.typers.values()].map(t => t.name || t);
     if (!names.length) typingEl.textContent = '';
     else if (names.length === 1) typingEl.textContent = `${names[0]} is typing…`;
     else if (names.length === 2) typingEl.textContent = `${names[0]} and ${names[1]} are typing…`;
@@ -1271,7 +1422,7 @@
 
   socket.on('help-queued', ({ message }) => toast(message || 'Help request queued'));
 
-  socket.on('error-message', ({ message }) => toast(message || 'Something went wrong'));
+  socket.on('error-message', ({ message }) => { if (!state.joining) toast(message || 'Something went wrong'); });
 
   const helpBtn = $('helpBtn');
   if (helpBtn) helpBtn.addEventListener('click', () => {
@@ -1283,17 +1434,86 @@
     helpForm.addEventListener('submit', (e) => {
       e.preventDefault();
       if (!state.joined) return toast('Join the session first');
-      socket.emit('request-help', {
+      if (!socket.connected || state.sending) return toast('Reconnect before requesting help');
+      const submit = helpForm.querySelector('[type=submit]');
+      submit.disabled = true;
+      socket.timeout(10000).emit('request-help', {
         title: $('helpTitle').value.trim(),
         category: $('helpCat').value,
         description: $('helpDesc').value.trim(),
         attachments: state.attachments,
+      }, (err, result) => {
+        submit.disabled = false;
+        if (err || !result?.ok) return toast(result?.error || 'Help request not confirmed. Try again.');
+        helpForm.reset();
+        closeModal('helpModal');
+        toast(result.queued ? 'Queued until a host is online' : 'Sent to the host');
       });
-      helpForm.reset();
-      closeModal('helpModal');
-      toast(state.session.hostOnline ? 'Sent to the host' : 'Queued until a host is online');
     });
   }
+
+  function hostAction(action, data = {}) {
+    if (!socket.connected || state.me?.role !== 'host') return toast('Host connection required');
+    socket.timeout(8000).emit('host-action', { action, ...data }, (err, result) => {
+      if (err || !result?.ok) return toast(result?.error || 'Action not confirmed');
+      toast('Settings updated');
+    });
+  }
+  function renderHostPanel() {
+    const panel = state.hostPanel || {};
+    $('hostQueue').textContent = String(panel.queued || 0);
+    $('hostOnline').textContent = String(state.users.length);
+    $('hostRooms').textContent = String(state.public.length);
+    $('hostPause').textContent = panel.paused ? 'Resume guest messaging' : 'Pause guest messaging';
+    $('hostLock').hidden = state.roomMeta?.type !== 'public';
+    $('hostLock').textContent = state.roomMeta?.locked ? 'Unlock current channel' : 'Lock current channel';
+    $('hostResolve').hidden = !state.roomMeta?.help;
+    $('hostResolve').textContent = state.roomMeta?.resolved ? 'Reopen help conversation' : 'Resolve help conversation';
+    const list = $('hostUsers');
+    list.replaceChildren();
+    const muted = new Map(panel.muted || []);
+    for (const user of state.users.filter(u => u.role !== 'host')) {
+      const blocked = (muted.get(user.id) || 0) > Date.now();
+      list.append(el('div', { class: 'moderation-row' }, el('span', { text: user.name }),
+        el('button', { type: 'button', class: 'btn ghost', onclick: () => hostAction('mute', { userId: user.id, enabled: !blocked }) }, blocked ? 'Unmute' : 'Mute 10 min')));
+    }
+    if (!list.childElementCount) list.append(el('p', { class: 'hint', text: 'No guests online' }));
+  }
+  $('hostBtn').addEventListener('click', () => {
+    $('hostAnnouncement').value = state.hostPanel?.announcement || '';
+    renderHostPanel(); openModal('hostModal');
+  });
+  $('hostAnnouncementForm').addEventListener('submit', e => { e.preventDefault(); hostAction('announcement', { text: $('hostAnnouncement').value }); });
+  $('hostPause').addEventListener('click', () => hostAction('pause', { enabled: !state.hostPanel?.paused }));
+  $('hostLock').addEventListener('click', () => hostAction('lock', { room: state.room, enabled: !state.roomMeta?.locked }));
+  $('hostResolve').addEventListener('click', () => hostAction('resolve', { room: state.room, enabled: !state.roomMeta?.resolved }));
+  $('unpinBtn').addEventListener('click', () => hostAction('pin', { room: state.room, messageId: null }));
+  socket.on('host-expired', () => { remember('agent.host', '', true); if (state.me) state.me.role = 'user'; state.canCreateRoom = false; closeModal('hostModal'); updateHeader(); updateMeCard(); toast('Host access expired. Leave and rejoin with the host code.'); });
+  socket.on('moderation', ({ muted }) => { state.muted = muted; updateRoomTools(); toast(muted ? 'You are temporarily muted' : 'You can send messages again'); if (muted) setTimeout(() => { state.muted = false; updateRoomTools(); }, 600000); });
+  $('historyMore').addEventListener('click', () => {
+    const room = state.room, btn = $('historyMore');
+    if (!socket.connected || !state.messages.length) return;
+    btn.disabled = true;
+    socket.timeout(8000).emit('history', { room, before: state.messages[0].id }, (err, result) => {
+      btn.disabled = false;
+      if (state.room !== room) return;
+      if (err || !result?.ok) return toast(result?.error || 'Could not load history');
+      const existing = new Set(state.messages.map(m => m.id)), oldHeight = messagesEl.scrollHeight, top = messagesEl.scrollTop;
+      state.messages = [...result.messages.filter(m => !existing.has(m.id)), ...state.messages];
+      state.hasOlder = result.hasOlder;
+      updateRoomTools(); renderMessages();
+      messagesEl.scrollTop = top + (messagesEl.scrollHeight - oldHeight);
+    });
+  });
+  $('exportRoom').addEventListener('click', () => {
+    if (!state.joined || !state.room) return;
+    const data = state.messages.map(m => ({ timestamp: new Date(m.ts).toISOString(), author: m.user?.name, text: m.text, attachments: (m.attachments || []).map(f => f.name) }));
+    const blob = new Blob([JSON.stringify({ room: state.roomLabel, messages: data }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = el('a', { href: url, download: 'agent-chat-' + Date.now() + '.json' });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('Loaded messages exported');
+  });
 
   async function refreshGateHealth() {
     try {

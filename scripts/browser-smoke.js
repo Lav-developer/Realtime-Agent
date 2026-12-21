@@ -1,0 +1,72 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const { start } = require('../server');
+
+(async () => {
+  process.env.HOST_CODE = 'test-browser-host';
+  process.env.ENABLE_PERSISTENCE = '0';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-browser-'));
+  const server = await start({port:0,host:'127.0.0.1',uploadsDir:dir});
+  let browser;
+  try {
+    browser = await chromium.launch({headless:true, ...(process.env.CHROMIUM_PATH ? { executablePath:process.env.CHROMIUM_PATH } : {}), args:['--no-sandbox']});
+    const host = await browser.newPage({viewport:{width:1440,height:900}});
+    const guest = await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:1});
+    const pageErrors=[];
+    for (const page of [host,guest]) page.on('pageerror',e=>pageErrors.push(e.message));
+    const base=`http://127.0.0.1:${server.port}`;
+    await Promise.all([host.goto(base),guest.goto(base)]);
+    // Use real forms, not mock data.
+    await host.locator('#gateName').fill('Workshop host');
+    await host.locator('summary').click();
+    await host.locator('#gateCode').fill('wrong');
+    await host.locator('#gateEnter').click();
+    await host.locator('#gateError').waitFor({state:'visible'});
+    await host.locator('#gateCode').fill('test-browser-host');
+    await host.locator('#gateEnter').click();
+    await host.locator('#hostBtn').waitFor({state:'visible'});
+    await guest.locator('#gateName').fill('Mobile guest');
+    await guest.locator('#gateEnter').click();
+    await guest.locator('#msgInput').waitFor({state:'visible'});
+    await guest.locator('#msgInput').fill('Hello from mobile');
+    await guest.locator('#sendBtn').click();
+    await host.getByText('Hello from mobile',{exact:true}).waitFor();
+    await host.locator('#hostBtn').click();
+    await host.locator('#hostAnnouncement').fill('Workshop now open');
+    await host.getByRole('button',{name:'Publish announcement'}).click();
+    await guest.locator('#announcement').waitFor({state:'visible'});
+    assert.equal(await guest.locator('#announcement').textContent(),'Workshop now open');
+    if(process.env.SMOKE_SCREENSHOTS) await host.screenshot({path:path.join(process.env.SMOKE_SCREENSHOTS,'host-dashboard.png')});
+    await host.locator('#hostModal [data-close]').click();
+    await host.getByText('Hello from mobile',{exact:true}).hover();
+    await host.getByRole('button',{name:'Pin message',exact:true}).click();
+    await guest.locator('#pinnedBanner').waitFor({state:'visible'});
+    await guest.locator('#fileInput').setInputFiles({name:'notes.txt',mimeType:'text/plain',buffer:Buffer.from('real attachment')});
+    await guest.locator('#attachPreview').waitFor({state:'visible'});
+    await guest.locator('#sendBtn').click();
+    await host.getByRole('button',{name:/notes\.txt/}).waitFor();
+    const download=host.waitForEvent('download');
+    await host.getByRole('button',{name:/notes\.txt/}).click();
+    assert.equal((await download).suggestedFilename(),'notes.txt');
+    await guest.locator('#helpBtn').click();
+    await guest.locator('#helpTitle').fill('Mobile support request');
+    await guest.locator('#helpForm button[type=submit]').click();
+    await guest.getByText('Mobile support request',{exact:true}).first().waitFor();
+    const width=await guest.evaluate(()=>({document:document.documentElement.scrollWidth,viewport:innerWidth,composer:document.querySelector('#composer').getBoundingClientRect().bottom}));
+    assert.ok(width.document<=width.viewport+1,JSON.stringify(width));
+    assert.ok(width.composer<=845,JSON.stringify(width));
+    if(process.env.SMOKE_SCREENSHOTS) await guest.screenshot({path:path.join(process.env.SMOKE_SCREENSHOTS,'mobile-chat.png')});
+    await guest.reload();
+    await guest.locator('#msgInput').waitFor({state:'visible'});
+    await guest.getByText('Mobile support request',{exact:true}).first().waitFor();
+    assert.deepEqual(pageErrors,[]);
+    console.log('Browser smoke passed: incorrect/correct host code, guest join, message delivery, announcement, pin, upload/download, private help DM, mobile layout, reconnect.');
+  } finally {
+    if(browser) await browser.close();
+    await server.close();
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+})().catch(e=>{console.error(e);process.exitCode=1;});

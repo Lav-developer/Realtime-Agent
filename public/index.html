@@ -13,7 +13,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,500;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=leave3" />
+    <link rel="stylesheet" href="styles.css?v=3.0" />
   </head>
   <body>
     <div id="gate" class="gate">
@@ -39,8 +39,11 @@
             <summary>I am hosting this session</summary>
             <label for="gateCode">Access code</label>
             <input id="gateCode" name="access" type="password" maxlength="64" autocomplete="off" spellcheck="false" />
+            <p class="hint">Forgot the host code? Reset HOST_CODE on your deployment dashboard and restart the server.</p>
           </details>
-          <p class="hint">No account required. Your name stays on this device.</p>
+          <p id="gateError" class="form-error" role="alert" hidden></p>
+          <p id="gateAnnouncement" class="notice-bar" hidden></p>
+          <p class="hint">No account required. Your signed device session stays in this browser. On shared devices, use Settings → Forget this device when done.</p>
         </form>
       </div>
     </div>
@@ -106,6 +109,7 @@
           </div>
           <div class="header-actions">
             <span id="connStatus" class="conn-status" title="Connection">🟡 Connecting</span>
+            <button id="hostBtn" class="help-btn" type="button" hidden>Manage</button>
             <button id="helpBtn" class="help-btn" type="button" title="Request help from the host">Help</button>
             <button id="searchToggle" class="icon-btn" type="button" title="Search this room" aria-label="Search messages">⌕</button>
             <button id="themeBtn" class="icon-btn" type="button" title="Toggle theme" aria-label="Toggle theme">◐</button>
@@ -122,6 +126,10 @@
 
         <div id="connBanner" class="conn-banner" hidden>Reconnecting to the workspace…</div>
 
+        <div id="announcement" class="notice-bar" role="status" hidden></div>
+        <div id="roomStatus" class="notice-bar muted-notice" role="status" hidden></div>
+        <div id="pinnedBanner" class="pinned-bar" hidden><strong>Pinned</strong><span id="pinnedText"></span><button id="unpinBtn" type="button" class="icon-btn" aria-label="Unpin message" hidden>×</button></div>
+        <div class="history-tools"><button id="historyMore" type="button" class="text-btn" hidden>Load older messages</button><button id="exportRoom" type="button" class="text-btn" title="Export loaded room messages as JSON">Export chat</button></div>
         <section id="messages" class="messages" aria-live="polite"></section>
 
         <button id="jumpLatest" class="jump-latest" type="button" hidden>↓ New messages</button>
@@ -141,7 +149,7 @@
         <form id="composer" class="composer" autocomplete="off">
           <input id="fileInput" type="file" hidden accept="image/*,.pdf,.txt,.zip,.json" />
           <button id="attachBtn" class="icon-btn composer-icon" type="button" title="Attach a file" aria-label="Attach file">＋</button>
-          <textarea id="msgInput" rows="1" placeholder="Message #general" disabled></textarea>
+          <textarea id="msgInput" maxlength="4000" rows="1" placeholder="Message #general" disabled></textarea>
           <button id="emojiToggle" class="icon-btn composer-icon" type="button" title="Emoji" aria-label="Insert emoji">☺</button>
           <button id="sendBtn" class="send-btn" type="submit" disabled>Send</button>
         </form>
@@ -199,6 +207,8 @@
         <form id="settingsForm">
           <label for="setName">Display name</label>
           <input id="setName" maxlength="32" />
+          <label for="setTheme">Appearance</label>
+          <select id="setTheme"><option value="dark">Dark</option><option value="light">Light</option></select>
           <label>Accent color</label>
           <div id="colorChoices" class="color-choices"></div>
           <label class="check"><input type="checkbox" id="setNotif" /> Desktop notifications</label>
@@ -211,6 +221,28 @@
           </div>
         </form>
         <button id="logoutBtn" class="btn danger logout-btn" type="button" data-action="logout">Leave session</button>
+        <button id="forgetDevice" class="text-btn forget-device" type="button">Forget this device</button>
+      </div>
+    </div>
+
+    <div id="hostModal" class="modal" hidden>
+      <div class="modal-card host-panel" role="dialog" aria-modal="true" aria-labelledby="hostTitle">
+        <div class="panel-heading"><h3 id="hostTitle">Host controls</h3><button type="button" class="icon-btn" data-close="hostModal" aria-label="Close host controls">×</button></div>
+        <div class="host-stats">
+          <div><strong id="hostOnline">0</strong><span>Online users</span></div>
+          <div><strong id="hostQueue">0</strong><span>Queued requests</span></div>
+          <div><strong id="hostRooms">0</strong><span>Channels</span></div>
+        </div>
+        <form id="hostAnnouncementForm">
+          <label for="hostAnnouncement">Workspace announcement</label>
+          <textarea id="hostAnnouncement" rows="2" maxlength="240" placeholder="Share a session-wide update. Clear to remove."></textarea>
+          <button class="btn" type="submit">Publish announcement</button>
+        </form>
+        <h4>Conversation controls</h4>
+        <div class="host-actions"><button id="hostPause" type="button" class="btn ghost">Pause guest messaging</button>
+          <button id="hostLock" type="button" class="btn ghost">Lock current channel</button>
+          <button id="hostResolve" type="button" class="btn ghost" hidden>Resolve help conversation</button></div>
+        <h4>Guest moderation</h4><div id="hostUsers" class="moderation-list"></div>
       </div>
     </div>
 
@@ -237,6 +269,6 @@
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
     <script src="/socket.io/socket.io.js"></script>
-    <script src="client.js?v=ui4"></script>
+    <script src="client.js?v=3.0"></script>
   </body>
 </html>

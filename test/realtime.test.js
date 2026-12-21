@@ -37,7 +37,7 @@ function connect(name, extra = {}) {
       resolve(bag);
     });
     socket.on('connect', () => {
-      socket.emit('join', { id: extra.id || uid(name.toLowerCase()), name, color: '#3b82f6', room: extra.room || 'General', hostCode: extra.hostCode });
+      socket.emit('join', { id: extra.id || uid(name.toLowerCase()), name, color: '#3b82f6', room: extra.room || 'General', hostCode: extra.hostCode, sessionToken: extra.sessionToken, hostToken: extra.hostToken });
     });
   });
 }
@@ -168,7 +168,7 @@ test('help DM has private membership, supports long IDs, and survives reconnect'
   // The shared test server retains a short reconnect grace window. Clear stale
   // test-only presence entries before establishing this exact host/user pair.
   runtime.internals.online.clear();
-  // Browser UUIDs create a 77-character DM name, which must never be truncated
+  // Server UUIDs create a 77-character DM name, which must never be truncated
   // by the public-channel sanitizer on join-room.
   const hostId = `host_${'h'.repeat(55)}`;
   const userId = `user_${'u'.repeat(55)}`;
@@ -177,9 +177,9 @@ test('help DM has private membership, supports long IDs, and survives reconnect'
   const user = await connect('HelpUser', { id: userId });
   user.socket.emit('request-help', { title: 'Cannot build', category: 'Coding', description: 'A private detail' });
   const dm = await waitFor(() => [...runtime.internals.roomsMeta.entries()]
-    .find(([name, meta]) => meta.help && meta.members.includes(hostId) && meta.members.includes(userId))?.[0], 4000);
+    .find(([name, meta]) => meta.help && meta.members.includes(host.user.id) && meta.members.includes(user.user.id))?.[0], 4000);
   assert.ok(dm.length > 40);
-  assert.deepEqual(runtime.internals.roomsMeta.get(dm).members.sort(), [hostId, userId].sort());
+  assert.deepEqual(runtime.internals.roomsMeta.get(dm).members.sort(), [host.user.id, user.user.id].sort());
   await waitFor(() => host.workspace?.dms.some((d) => d.room === dm));
   host.socket.emit('join-room', dm);
   await waitFor(() => host.rooms.includes(dm));
@@ -194,7 +194,7 @@ test('help DM has private membership, supports long IDs, and survives reconnect'
   assert.equal(outsider.rooms.includes(dm), false);
 
   host.socket.close();
-  const reconnectedHost = await connect('HelpHost', { id: hostId, room: dm });
+  const reconnectedHost = await connect('HelpHost', { id: hostId, sessionToken: host.user.sessionToken, hostToken: host.user.hostToken, room: dm });
   await waitFor(() => reconnectedHost.rooms.includes(dm));
   reconnectedHost.socket.emit('message', { room: dm, text: 'Still private.' });
   await waitFor(() => user.messages.some((m) => m.text === 'Still private.'));
@@ -231,8 +231,8 @@ test('reconnect restores the session', async () => {
   first.socket.emit('join-room', 'Career');
   await waitFor(() => first.rooms.includes('Career'));
   first.socket.close();
-  const second = await connect('Rejoin', { id, room: 'Career' });
-  assert.equal(second.user.id, id);
+  const second = await connect('Rejoin', { id, sessionToken: first.user.sessionToken, room: 'Career' });
+  assert.equal(second.user.id, first.user.id);
   assert.ok(second.rooms.includes('Career') || second.user.room === 'Career');
   host.socket.close();
   second.socket.close();
@@ -308,14 +308,17 @@ test('guests cannot create rooms; host can', async () => {
 });
 
 test('upload allow-list rejects bad types', async () => {
+  const guest = await connect('Uploader');
+  const headers = { Authorization: 'Bearer ' + guest.user.sessionToken };
   const fd = new FormData();
   fd.append('file', new Blob([Buffer.from('MZ')], { type: 'application/x-msdownload' }), 'x.exe');
-  const res = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: fd });
+  const res = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: fd, headers });
   assert.equal(res.status, 400);
   const ok = new FormData();
   ok.append('file', new Blob(['hello'], { type: 'text/plain' }), 'note.txt');
-  const res2 = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: ok });
+  const res2 = await fetch(`http://127.0.0.1:${port}/upload`, { method: 'POST', body: ok, headers });
   assert.equal(res2.status, 200);
+  guest.socket.close();
 });
 
 test('leave removes the user immediately so they can join again', async () => {
@@ -325,7 +328,7 @@ test('leave removes the user immediately so they can join again', async () => {
   await waitFor(() => b.presence.some((p) => p.type === 'leave' && p.user.name === 'Leaver'));
   const health = await fetch(`http://127.0.0.1:${port}/api/health`).then((r) => r.json());
   assert.ok(health.users >= 1);
-  a.socket.emit('join', { id: a.user.id, name: 'Leaver', color: '#3b82f6', room: 'General' });
+  a.socket.emit('join', { sessionToken: a.user.sessionToken, name: 'Leaver', color: '#3b82f6', room: 'General' });
   await waitFor(() => b.presence.filter((p) => p.type === 'join' && p.user.name === 'Leaver').length >= 1);
   a.socket.close();
   b.socket.close();
@@ -336,4 +339,109 @@ test('message rate limit kicks in', async () => {
   for (let i = 0; i < 24; i++) a.socket.emit('message', { text: `n${i}`, room: 'General' });
   await waitFor(() => a.errors.some((e) => /too quickly/i.test(e)));
   a.socket.close();
+});
+
+function ack(socket, event, data) {
+  return new Promise((resolve,reject) => socket.timeout(3000).emit(event, data, (err,result) => err ? reject(err) : resolve(result)));
+}
+
+test('wrong host code is rejected, not silently logged in as a guest', async () => {
+  const socket = io(`http://127.0.0.1:${port}`, { transports: ['websocket'], reconnection: false });
+  try {
+    await new Promise(r => socket.once('connect',r));
+    const result = await ack(socket,'join',{name:'Wrong pin',hostCode:'invalid-test-code'});
+    assert.equal(result.ok,false);
+    assert.match(result.error,/Access code/);
+    assert.equal(runtime.internals.online.has('Wrong pin'),false);
+    const guest = await ack(socket,'join',{name:'Guest after rejection'});
+    assert.equal(guest.ok,true);
+  } finally { socket.close(); }
+});
+
+test('public device ids cannot impersonate guests or hosts; valid credentials restore host', async () => {
+  const host = await connect('ProtectedHost',{hostCode:HOST_CODE});
+  const attacker = await connect('Impersonator',{id:host.user.id});
+  try {
+    assert.notEqual(attacker.user.id,host.user.id);
+    assert.equal(attacker.user.role,'user');
+    const guest = await connect('SameDeviceGuest',{sessionToken:host.user.sessionToken});
+    try { assert.equal(guest.user.id,host.user.id); assert.equal(guest.user.role,'user'); }
+    finally { guest.socket.close(); }
+    const resumed = await connect('ProtectedHost',{sessionToken:host.user.sessionToken,hostToken:host.user.hostToken});
+    try { assert.equal(resumed.user.role,'host'); assert.equal(resumed.user.id,host.user.id); }
+    finally { resumed.socket.close(); }
+  } finally { host.socket.close(); attacker.socket.close(); }
+});
+
+test('acknowledged retries cannot create duplicate messages', async () => {
+  const guest = await connect('ReliableSender');
+  try {
+    const payload = {room:'General',text:'idempotent-chat',clientId:'retry-message-123'};
+    const a = await ack(guest.socket,'message',payload);
+    const b = await ack(guest.socket,'message',payload);
+    assert.equal(a.ok,true);
+    assert.equal(b.messageId,a.messageId);
+    assert.equal(b.duplicate,true);
+    assert.equal(runtime.internals.rooms.get('General').filter(m=>m.id===a.messageId).length,1);
+  } finally {guest.socket.close();}
+});
+
+test('host controls are enforced server-side and history is access-controlled', async () => {
+  const host = await connect('Moderator',{hostCode:HOST_CODE});
+  const guest = await connect('ModeratedGuest');
+  try {
+    assert.equal((await ack(guest.socket,'host-action',{action:'pause',enabled:true})).ok,false);
+    assert.equal((await ack(host.socket,'host-action',{action:'announcement',text:'Live workshop'})).ok,true);
+    await waitFor(()=>guest.session?.announcement==='Live workshop');
+    host.socket.emit('create-room',{name:'ModerationLab'});
+    await waitFor(()=>host.rooms.includes('ModerationLab'));
+    assert.equal((await ack(host.socket,'host-action',{action:'lock',room:'ModerationLab',enabled:true})).ok,true);
+    assert.equal((await ack(guest.socket,'message',{room:'ModerationLab',text:'blocked'})).ok,false);
+    assert.equal((await ack(host.socket,'host-action',{action:'lock',room:'ModerationLab',enabled:false})).ok,true);
+    const sent=await ack(guest.socket,'message',{room:'ModerationLab',text:'pin this'});
+    assert.equal(sent.ok,true);
+    assert.equal((await ack(host.socket,'host-action',{action:'pin',room:'ModerationLab',messageId:sent.messageId})).ok,true);
+    const history=await ack(guest.socket,'history',{room:'ModerationLab'});
+    assert.equal(history.ok,true);
+    assert.ok(history.messages.some(m=>m.id===sent.messageId));
+    assert.equal((await ack(host.socket,'host-action',{action:'mute',userId:guest.user.id,enabled:true})).ok,true);
+    assert.equal((await ack(guest.socket,'message',{room:'General',text:'muted'})).ok,false);
+    assert.equal((await ack(host.socket,'host-action',{action:'mute',userId:guest.user.id,enabled:false})).ok,true);
+    assert.equal((await ack(host.socket,'host-action',{action:'pause',enabled:true})).ok,true);
+    assert.equal((await ack(guest.socket,'message',{room:'General',text:'paused'})).ok,false);
+    assert.equal((await ack(host.socket,'host-action',{action:'pause',enabled:false})).ok,true);
+  } finally {host.socket.close();guest.socket.close();}
+});
+
+test('private attachment requires authenticated room membership', async () => {
+  const a=await connect('UploadOwner'), b=await connect('UploadPeer'), outsider=await connect('UploadOutsider');
+  try {
+    const base=`http://127.0.0.1:${port}`, headers={Authorization:'Bearer '+a.user.sessionToken};
+    const fd=new FormData();fd.append('file',new Blob(['private attachment'],{type:'text/plain'}),'private.txt');
+    assert.equal((await fetch(base+'/upload',{method:'POST',body:fd})).status,401);
+    const uploaded=await fetch(base+'/upload',{method:'POST',body:fd,headers});
+    assert.equal(uploaded.status,200);
+    const file=await uploaded.json();
+    a.socket.emit('create-dm',b.user.id);
+    const room=await waitFor(()=>a.rooms.find(r=>r.startsWith('dm-')));
+    assert.equal((await ack(a.socket,'message',{room,attachments:[file]})).ok,true);
+    const download=await fetch(base+file.url,{headers:{Authorization:'Bearer '+b.user.sessionToken}});
+    assert.equal(download.status,200);
+    assert.equal(await download.text(),'private attachment');
+    assert.equal((await fetch(base+file.url)).status,404);
+    assert.equal((await fetch(base+file.url,{headers:{Authorization:'Bearer '+outsider.user.sessionToken}})).status,404);
+    assert.equal((await ack(outsider.socket,'history',{room})).ok,false);
+    assert.equal((await ack(outsider.socket,'message',{room:'General',attachments:[file]})).ok,false);
+    const forged=new FormData();forged.append('file',new Blob(['not a png'],{type:'image/png'}),'forged.png');
+    assert.equal((await fetch(base+'/upload',{method:'POST',body:forged,headers})).status,400);
+  } finally {a.socket.close();b.socket.close();outsider.socket.close();}
+});
+
+test('null or malformed realtime events do not crash the server', async () => {
+  const guest=await connect('Malformed');
+  try {
+    for (const event of ['delete-message','edit-message','reaction','history','host-action']) guest.socket.emit(event,null);
+    const res=await ack(guest.socket,'message',{room:'General',text:'still alive'});
+    assert.equal(res.ok,true);
+  } finally {guest.socket.close();}
 });
